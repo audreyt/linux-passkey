@@ -68,9 +68,15 @@ impl EcSecretKey for HwSecretKey {
     }
 
     fn sign(&self, message: &[u8]) -> HwSignature {
-        let raw = crate::backend::get()
-            .sign(&self.key, message)
-            .expect("backend sign failed");
+        // Hardware signing can be denied (wrong finger), time out, or be
+        // cancelled by the CTAPHID host. The OpenSK trait cannot return an
+        // error, so return an invalid signature for this ceremony rather than
+        // panic and remove the virtual authenticator from every browser. No RP
+        // will accept it; the next request gets a fresh biometric operation.
+        let raw = crate::backend::get().sign(&self.key, message).unwrap_or_else(|error| {
+            tracing::warn!(%error, "hardware-backed signature was not produced");
+            [0; 64]
+        });
         HwSignature { raw }
     }
 

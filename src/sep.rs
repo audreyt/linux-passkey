@@ -5,11 +5,11 @@
 //! ioctls, so this daemon's group gets no access to Touch ID itself
 //! (`/dev/sep-bio`, which fprintd uses).
 //!
-//! **Credential keys.** `SEP_BIO_KEY_CREATE` on `/dev/sep-key` has the enclave
-//! create a P-256 key pair and return the public point plus the private key
-//! wrapped by the enclave; `SEP_BIO_KEY_SIGN` signs a digest with such a blob.
-//! The private key never leaves the enclave, and a blob is useless anywhere else.
-//! Key material: `[1][65-byte public point 04||X||Y][enclave blob]`.
+//! **Credential keys.** `SEP_KEY_CREATE` on `/dev/sep-key` creates a P-256 key
+//! with a `.biometryCurrentSet` access-control list. `SEP_KEY_SIGN` signs only
+//! after the enclave itself matches a finger enrolled when the key was made.
+//! The private key never leaves the enclave, and its opaque handle is useless
+//! anywhere else. Key material: `[2][65-byte public point 04||X||Y][handle]`.
 //!
 //! **Store cipher.** The AES-256 store key is a kernel *trusted key* sealed by the
 //! enclave (`trusted.source=applesep`). Its sealed form is kept in
@@ -26,46 +26,64 @@ use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-// --- /dev/sep-bio ABI (drivers/soc/apple/sep-bio.h) ------------------------------
+// --- /dev/sep-key ABI (include/uapi/linux/apple-sep.h) ---------------------------
 
 const PUB_LEN: usize = 65;
 const DIGEST_LEN: usize = 32;
 const SIG_MAX: usize = 72;
-const KEY_BLOB_MAX: usize = 1024;
+const KEY_HANDLE_MAX: usize = 2048;
+const CREATE_BIOMETRY_CURRENT_SET: u32 = 0x1;
+
+#[repr(C)]
+#[derive(Default)]
+struct KeyInfo {
+    version: u32,
+    flags_supported: u32,
+    handle_max: u32,
+    features: u32,
+}
 
 #[repr(C)]
 struct KeyCreate {
-    blob_len: u32,
-    public: [u8; PUB_LEN],
+    flags: u32,
+    handle_len: u32,
+    public_key: [u8; PUB_LEN],
     reserved: [u8; 3],
-    blob: [u8; KEY_BLOB_MAX],
+    handle: [u8; KEY_HANDLE_MAX],
 }
 
 #[repr(C)]
 struct KeySign {
-    blob_len: u32,
-    sig_len: u32,
+    flags: u32,
+    handle_len: u32,
     digest: [u8; DIGEST_LEN],
+    sig_len: u32,
     signature: [u8; SIG_MAX],
-    blob: [u8; KEY_BLOB_MAX],
+    handle: [u8; KEY_HANDLE_MAX],
 }
 
-const _: () = assert!(std::mem::size_of::<KeyCreate>() == 1096);
-const _: () = assert!(std::mem::size_of::<KeySign>() == 1136);
+const _: () = assert!(std::mem::size_of::<KeyInfo>() == 16);
+const _: () = assert!(std::mem::size_of::<KeyCreate>() == 2124);
+const _: () = assert!(std::mem::size_of::<KeySign>() == 2164);
 
 const fn ioc(dir: u64, nr: u64, size: usize) -> u64 {
     (dir << 30) | ((size as u64) << 16) | (0xB1 << 8) | nr
 }
 const IOC_READ: u64 = 2;
 const IOC_RW: u64 = 3;
-const SEP_BIO_KEY_CREATE: u64 = ioc(IOC_READ, 0x0b, std::mem::size_of::<KeyCreate>());
-const SEP_BIO_KEY_SIGN: u64 = ioc(IOC_RW, 0x0c, std::mem::size_of::<KeySign>());
+const SEP_KEY_GET_INFO: u64 = ioc(IOC_READ, 0x20, std::mem::size_of::<KeyInfo>());
+const SEP_KEY_CREATE: u64 = ioc(IOC_RW, 0x21, std::mem::size_of::<KeyCreate>());
+const SEP_KEY_SIGN: u64 = ioc(IOC_RW, 0x22, std::mem::size_of::<KeySign>());
+const SEP_KEY_CANCEL: u64 = ioc(0, 0x25, 0);
 
-const KEY_VERSION: u8 = 1;
+const KEY_VERSION: u8 = 2;
 
 static DEVICE: OnceLock<Mutex<File>> = OnceLock::new();
+static CANCEL_DEVICE: OnceLock<File> = OnceLock::new();
 
 /// Open the enclave key device (default `/dev/sep-key`). Call once at startup.
 pub fn init(device: &str) -> Result<()> {
@@ -74,11 +92,31 @@ pub fn init(device: &str) -> Result<()> {
         .write(true)
         .open(device)
         .with_context(|| {
-            format!("open {device} (Secure Enclave key device; needs the apple_sep key-ioctls patch and access, e.g. the linux-passkey group)")
+            format!("open {device} (Secure Enclave key device; needs apple_sep and permission to use it)")
         })?;
+    let cancel = f.try_clone().context("clone the Secure Enclave key device for cancellation")?;
     DEVICE
         .set(Mutex::new(f))
-        .map_err(|_| anyhow!("Secure Enclave backend already initialized"))
+        .map_err(|_| anyhow!("Secure Enclave backend already initialized"))?;
+    CANCEL_DEVICE
+        .set(cancel)
+        .map_err(|_| anyhow!("Secure Enclave cancel device already initialized"))?;
+    let mut info = KeyInfo::default();
+    ioctl(SEP_KEY_GET_INFO, &mut info).context("read Secure Enclave key interface")?;
+    if info.version < 3
+        || info.flags_supported & CREATE_BIOMETRY_CURRENT_SET == 0
+        || info.handle_max == 0
+        || info.handle_max as usize > KEY_HANDLE_MAX
+    {
+        bail!(
+            "Secure Enclave key interface cannot provide cancellable biometry-current-set keys (version {}, flags {:#x}, handle max {})",
+            info.version,
+            info.flags_supported,
+            info.handle_max
+        );
+    }
+    tracing::info!(version = info.version, features = info.features, "Secure Enclave key interface ready");
+    Ok(())
 }
 
 fn ioctl<T>(request: u64, arg: &mut T) -> Result<()> {
@@ -95,6 +133,53 @@ fn ioctl<T>(request: u64, arg: &mut T) -> Result<()> {
     Ok(())
 }
 
+fn cancel_touch() {
+    let Some(dev) = CANCEL_DEVICE.get() else {
+        return;
+    };
+    // SAFETY: SEP_KEY_CANCEL is an argument-less ioctl on a live device fd.
+    let rc = unsafe { libc::ioctl(dev.as_raw_fd(), SEP_KEY_CANCEL as _) };
+    if rc < 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "could not cancel Secure Enclave touch wait");
+    }
+}
+
+/// Cancels a blocking biometric SIGN when its CTAPHID host cancels or closes.
+struct TouchCancel {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TouchCancel {
+    fn start() -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = done.clone();
+        let cid = crate::request::current_cid();
+        let host_closes = (!crate::request::is_internal()).then(crate::uhid::closes);
+        let thread = std::thread::spawn(move || {
+            while !worker_done.load(Ordering::Acquire) {
+                let host_gone = host_closes.is_some_and(|before| crate::uhid::closes() != before);
+                if host_gone || crate::uhid::take_cancel(cid) {
+                    cancel_touch();
+                    crate::uhid::push_cancel(cid);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        TouchCancel { done, thread: Some(thread) }
+    }
+}
+
+impl Drop for TouchCancel {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 pub struct SepBackend;
 
 impl crate::backend::Backend for SepBackend {
@@ -104,20 +189,21 @@ impl crate::backend::Backend for SepBackend {
 
     fn create_key(&self) -> Result<Vec<u8>> {
         let mut req = KeyCreate {
-            blob_len: 0,
-            public: [0; PUB_LEN],
+            flags: CREATE_BIOMETRY_CURRENT_SET,
+            handle_len: 0,
+            public_key: [0; PUB_LEN],
             reserved: [0; 3],
-            blob: [0; KEY_BLOB_MAX],
+            handle: [0; KEY_HANDLE_MAX],
         };
-        ioctl(SEP_BIO_KEY_CREATE, &mut req).context("enclave key create")?;
-        let n = req.blob_len as usize;
-        if n == 0 || n > KEY_BLOB_MAX || req.public[0] != 0x04 {
-            bail!("enclave returned a malformed key (blob {n} bytes)");
+        ioctl(SEP_KEY_CREATE, &mut req).context("enclave biometric key create")?;
+        let n = req.handle_len as usize;
+        if n == 0 || n > KEY_HANDLE_MAX || req.public_key[0] != 0x04 {
+            bail!("enclave returned a malformed key (handle {n} bytes)");
         }
         let mut out = Vec::with_capacity(1 + PUB_LEN + n);
         out.push(KEY_VERSION);
-        out.extend_from_slice(&req.public);
-        out.extend_from_slice(&req.blob[..n]);
+        out.extend_from_slice(&req.public_key);
+        out.extend_from_slice(&req.handle[..n]);
         Ok(out)
     }
 
@@ -127,16 +213,18 @@ impl crate::backend::Backend for SepBackend {
     }
 
     fn sign(&self, key: &[u8], message: &[u8]) -> Result<[u8; 64]> {
-        let (_, blob) = split_key(key)?;
+        let (_, handle) = split_key(key)?;
         let mut req = KeySign {
-            blob_len: blob.len() as u32,
-            sig_len: 0,
+            flags: 0,
+            handle_len: handle.len() as u32,
             digest: Sha256::digest(message).into(),
+            sig_len: 0,
             signature: [0; SIG_MAX],
-            blob: [0; KEY_BLOB_MAX],
+            handle: [0; KEY_HANDLE_MAX],
         };
-        req.blob[..blob.len()].copy_from_slice(blob);
-        ioctl(SEP_BIO_KEY_SIGN, &mut req).context("enclave sign")?;
+        req.handle[..handle.len()].copy_from_slice(handle);
+        let _cancel = TouchCancel::start();
+        ioctl(SEP_KEY_SIGN, &mut req).context("Touch ID-gated enclave sign")?;
         let n = (req.sig_len as usize).min(SIG_MAX);
         der_signature_to_raw(&req.signature[..n])
     }
@@ -160,7 +248,7 @@ impl crate::backend::Backend for SepBackend {
 /// Split key material into (public point, enclave blob).
 fn split_key(key: &[u8]) -> Result<(&[u8], &[u8])> {
     match key {
-        [KEY_VERSION, rest @ ..] if rest.len() > PUB_LEN && rest.len() - PUB_LEN <= KEY_BLOB_MAX => {
+        [KEY_VERSION, rest @ ..] if rest.len() > PUB_LEN && rest.len() - PUB_LEN <= KEY_HANDLE_MAX => {
             Ok(rest.split_at(PUB_LEN))
         }
         [v, ..] if *v != KEY_VERSION => bail!("unknown Secure Enclave key version {v}"),

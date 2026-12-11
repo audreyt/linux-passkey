@@ -62,7 +62,7 @@ ENVIRONMENT:
   LINUX_PASSKEY_PINENTRY   pinentry binary for the confirm dialog
   LINUX_PASSKEY_BACKEND    hardware behind the keys: tpm (default) or sep
   LINUX_PASSKEY_SEP_DEVICE Secure Enclave key device (default /dev/sep-key)
-  LINUX_PASSKEY_UV         approval: pinentry (dialog, default) or fprintd (dialog, then finger)
+  LINUX_PASSKEY_UV         approval: pinentry, fprintd, or sep (finger enforced by signing key)
   LINUX_PASSKEY_FPRINTD_VERIFY  fprintd-verify binary (default fprintd-verify)";
 
 /// `LINUX_PASSKEY_<name>`, falling back to the pre-rename `TPM2_PASSKEY_<name>`.
@@ -114,11 +114,19 @@ fn main() -> Result<()> {
         .init();
 
     let pinentry_bin = env_var("PINENTRY").unwrap_or_else(|| "pinentry".to_string());
-    // How requests are approved: the pinentry dialog, then (fprintd) the finger.
-    let fprintd_verify = match env_var("UV").as_deref().unwrap_or("pinentry") {
-        "pinentry" => None,
-        "fprintd" => Some(env_var("FPRINTD_VERIFY").unwrap_or_else(|| "fprintd-verify".to_string())),
-        other => anyhow::bail!("unknown LINUX_PASSKEY_UV '{other}' (supported: pinentry, fprintd)"),
+    let backend_name = env_var("BACKEND").unwrap_or_else(|| "tpm".into());
+    // With SEP UV, MakeCredential/GetAssertion proceed directly to the
+    // credential signature: that operation itself waits for Touch ID inside
+    // the enclave, so a separate dialog or fprintd match would mean two steps.
+    let (fprintd_verify, sep_uv) = match env_var("UV").as_deref().unwrap_or("pinentry") {
+        "pinentry" => (None, false),
+        "fprintd" => (
+            Some(env_var("FPRINTD_VERIFY").unwrap_or_else(|| "fprintd-verify".to_string())),
+            false,
+        ),
+        "sep" if backend_name == "sep" => (None, true),
+        "sep" => anyhow::bail!("LINUX_PASSKEY_UV=sep requires LINUX_PASSKEY_BACKEND=sep"),
+        other => anyhow::bail!("unknown LINUX_PASSKEY_UV '{other}' (supported: pinentry, fprintd, sep)"),
     };
     let agents = agent::Agents {
         dialog: env_var("DIALOG").filter(|d| !d.is_empty()),
@@ -126,7 +134,7 @@ fn main() -> Result<()> {
             .map(|a| a.split(':').filter(|p| !p.is_empty()).map(String::from).collect())
             .unwrap_or_default(),
     };
-    let check = presence::UserCheck { agents, pinentry_bin, fprintd_verify };
+    let check = presence::UserCheck { agents, pinentry_bin, fprintd_verify, sep_uv };
     let tcti = env_var("TCTI").unwrap_or_else(|| "device:/dev/tpmrm0".to_string());
     let data_dir = match env_var("DATA_DIR") {
         Some(dir) => std::path::PathBuf::from(dir),
@@ -150,7 +158,6 @@ fn main() -> Result<()> {
     }
 
     // The hardware behind the keys and the store.
-    let backend_name = env_var("BACKEND").unwrap_or_else(|| "tpm".into());
     match backend_name.as_str() {
         "tpm" => {
             tpm::init(&tcti)?;
