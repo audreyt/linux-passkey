@@ -29,7 +29,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // --- /dev/sep-key ABI (include/uapi/linux/apple-sep.h) ---------------------------
 
@@ -158,12 +158,17 @@ impl TouchCancel {
         let cid = crate::request::current_cid();
         let host_closes = (!crate::request::is_internal()).then(crate::uhid::closes);
         let thread = std::thread::spawn(move || {
+            let mut last_keepalive = Instant::now();
             while !worker_done.load(Ordering::Acquire) {
                 let host_gone = host_closes.is_some_and(|before| crate::uhid::closes() != before);
                 if host_gone || crate::uhid::take_cancel(cid) {
                     cancel_touch();
                     crate::uhid::push_cancel(cid);
                     break;
+                }
+                if host_closes.is_some() && last_keepalive.elapsed() >= Duration::from_millis(100) {
+                    crate::uhid::send_keepalive(cid);
+                    last_keepalive = Instant::now();
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
