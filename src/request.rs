@@ -258,6 +258,56 @@ pub fn has_credential<E: Env>(env: &mut E, rp: &str, ids: &[Vec<u8>]) -> bool {
     })
 }
 
+/// Resident credentials present before a makeCredential request runs. OpenSK
+/// writes a discoverable credential before producing its self-attestation, so
+/// a hardware signing timeout must remove anything that request just added.
+pub struct RegistrationSnapshot {
+    rp: String,
+    ids: Vec<Vec<u8>>,
+}
+
+pub fn registration_snapshot<E: Env>(env: &mut E) -> Option<RegistrationSnapshot> {
+    let Request::Register { rp, .. } = current()? else {
+        return None;
+    };
+    let mut result = Ok(());
+    let ids = opensk::ctap::storage::iter_credentials(env, &mut result)
+        .ok()?
+        .map(|(_, c)| c)
+        .filter(|c| c.rp_id == rp)
+        .map(|c| c.credential_id)
+        .collect();
+    result.ok()?;
+    Some(RegistrationSnapshot { rp, ids })
+}
+
+/// Remove only credentials added by the registration represented by `before`.
+pub fn rollback_failed_registration<E: Env>(env: &mut E, before: Option<RegistrationSnapshot>) {
+    let Some(before) = before else {
+        return;
+    };
+    let mut result = Ok(());
+    let Ok(entries) = opensk::ctap::storage::iter_credentials(env, &mut result) else {
+        tracing::error!(rp = %before.rp, "could not inspect credentials after failed signing");
+        return;
+    };
+    let added: Vec<Vec<u8>> = entries
+        .map(|(_, c)| c)
+        .filter(|c| c.rp_id == before.rp && !before.ids.contains(&c.credential_id))
+        .map(|c| c.credential_id)
+        .collect();
+    if let Err(error) = result {
+        tracing::error!(rp = %before.rp, ?error, "could not inspect credentials after failed signing");
+        return;
+    }
+    for id in added {
+        match opensk::ctap::storage::delete_credential(env, &id) {
+            Ok(()) => tracing::info!(rp = %before.rp, "rolled back credential after failed signing"),
+            Err(error) => tracing::error!(rp = %before.rp, ?error, "could not roll back credential after failed signing"),
+        }
+    }
+}
+
 /// Map a complete CTAPHID message to a Request. Returns None for messages
 /// that never need a gesture (ping, init, getInfo, …) so they don't clobber
 /// the context of the one that does.
