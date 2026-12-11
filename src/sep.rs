@@ -14,9 +14,10 @@
 //! **Store cipher.** The AES-256 store key is a kernel *trusted key* sealed by the
 //! enclave (`trusted.source=applesep`). Its sealed form is kept in
 //! `dir/sep-seal.hex`; at startup it is loaded into this process's keyring, and
-//! the store is encrypted with `gcm(aes)` inside the kernel (AF_ALG, keyed by
-//! the keyring entry), so the AES key is never in this process's memory.
-//! `store.enc` keeps the [`crate::store::SoftwareGcm`] layout:
+//! the store is encrypted with `ccm(aes)` inside the kernel (AF_ALG, keyed by
+//! the keyring entry), so the AES key is never in this process's memory. CCM is
+//! on Aurora's level-1 AF_ALG allowlist; GCM is deliberately not.
+//! `store.enc` keeps the [`crate::store::SoftwareGcm`] envelope layout:
 //! `[12-byte nonce][ciphertext || 16-byte tag]`.
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -241,7 +242,7 @@ impl crate::backend::Backend for SepBackend {
             tracing::info!("sealed a fresh store key to the Secure Enclave");
             serial
         };
-        Ok(Box::new(KernelGcm { serial }))
+        Ok(Box::new(KernelCcm { serial }))
     }
 }
 
@@ -334,20 +335,20 @@ fn read_key(serial: i32) -> Result<String> {
     Ok(String::from_utf8(buf)?)
 }
 
-// --- AES-256-GCM in the kernel (AF_ALG), keyed by the trusted key -----------------
+// --- AES-256-CCM in the kernel (AF_ALG), keyed by the trusted key -----------------
 
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 
-struct KernelGcm {
+struct KernelCcm {
     serial: i32,
 }
 
-impl crate::backend::StoreCipher for KernelGcm {
+impl crate::backend::StoreCipher for KernelCcm {
     fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>> {
         let mut nonce = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
-        let ct = kernel_gcm(self.serial, libc::ALG_OP_ENCRYPT, &nonce, plain, plain.len() + TAG_LEN)?;
+        let ct = kernel_ccm(self.serial, libc::ALG_OP_ENCRYPT, &nonce, plain, plain.len() + TAG_LEN)?;
         let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
@@ -359,7 +360,7 @@ impl crate::backend::StoreCipher for KernelGcm {
             bail!("store file too short");
         }
         let (nonce, ct) = data.split_at(NONCE_LEN);
-        kernel_gcm(self.serial, libc::ALG_OP_DECRYPT, nonce.try_into()?, ct, ct.len() - TAG_LEN)
+        kernel_ccm(self.serial, libc::ALG_OP_DECRYPT, nonce.try_into()?, ct, ct.len() - TAG_LEN)
             .map_err(|e| anyhow!("decrypt store: {e}"))
     }
 }
@@ -374,7 +375,16 @@ fn check(rc: libc::c_int, what: &str) -> Result<()> {
 /// One AEAD operation (no associated data). Encrypt: `input` = plaintext, output
 /// = ciphertext || tag. Decrypt: `input` = ciphertext || tag, output = plaintext;
 /// a wrong key or tampered data fails with EBADMSG.
-fn kernel_gcm(
+fn ccm_iv(nonce: &[u8; NONCE_LEN]) -> [u8; 16] {
+    // Linux's ccm(aes) API takes the RFC 3610 B0/counter prefix. L=3 gives a
+    // 12-byte nonce and a 24-bit message length; byte zero carries L' = L - 1.
+    let mut iv = [0u8; 16];
+    iv[0] = 2;
+    iv[1..1 + NONCE_LEN].copy_from_slice(nonce);
+    iv
+}
+
+fn kernel_ccm(
     serial: i32,
     op: libc::c_int,
     nonce: &[u8; NONCE_LEN],
@@ -391,14 +401,14 @@ fn kernel_gcm(
         let mut sa: libc::sockaddr_alg = std::mem::zeroed();
         sa.salg_family = libc::AF_ALG as u16;
         sa.salg_type[..4].copy_from_slice(b"aead");
-        sa.salg_name[..8].copy_from_slice(b"gcm(aes)");
+        sa.salg_name[..8].copy_from_slice(b"ccm(aes)");
         check(
             libc::bind(
                 tfm.as_raw_fd(),
                 &sa as *const _ as *const libc::sockaddr,
                 std::mem::size_of::<libc::sockaddr_alg>() as u32,
             ),
-            "bind gcm(aes)",
+            "bind ccm(aes)",
         )?;
         check(
             libc::setsockopt(
@@ -408,7 +418,7 @@ fn kernel_gcm(
                 &serial as *const i32 as *const libc::c_void,
                 4,
             ),
-            "set the trusted key on gcm(aes)",
+            "set the trusted key on ccm(aes)",
         )?;
         check(
             libc::setsockopt(
@@ -418,7 +428,7 @@ fn kernel_gcm(
                 std::ptr::null(),
                 TAG_LEN as u32,
             ),
-            "set the GCM tag size",
+            "set the CCM tag size",
         )?;
         let opfd = libc::accept(tfm.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut());
         check(opfd, "AF_ALG accept")?;
@@ -426,7 +436,8 @@ fn kernel_gcm(
 
         // Control messages: the operation, the IV (u32 length + bytes), assoclen 0.
         let op_len = std::mem::size_of::<u32>();
-        let iv_len = std::mem::size_of::<u32>() + NONCE_LEN;
+        let ccm_iv = ccm_iv(nonce);
+        let iv_len = std::mem::size_of::<u32>() + ccm_iv.len();
         let assoc_len = std::mem::size_of::<u32>();
         let space = libc::CMSG_SPACE(op_len as u32)
             + libc::CMSG_SPACE(iv_len as u32)
@@ -454,8 +465,8 @@ fn kernel_gcm(
         (*c).cmsg_type = libc::ALG_SET_IV;
         (*c).cmsg_len = libc::CMSG_LEN(iv_len as u32) as _;
         let d = libc::CMSG_DATA(c);
-        std::ptr::write_unaligned(d as *mut u32, NONCE_LEN as u32);
-        std::ptr::copy_nonoverlapping(nonce.as_ptr(), d.add(4), NONCE_LEN);
+        std::ptr::write_unaligned(d as *mut u32, ccm_iv.len() as u32);
+        std::ptr::copy_nonoverlapping(ccm_iv.as_ptr(), d.add(4), ccm_iv.len());
 
         let c = libc::CMSG_NXTHDR(&msg, c);
         (*c).cmsg_level = libc::SOL_ALG;
@@ -520,6 +531,15 @@ mod tests {
         assert_eq!(y[31], 64);
         assert!(split_key(&[2, 0x04]).is_err());
         assert!(split_key(&key[..60]).is_err());
+    }
+
+    #[test]
+    fn ccm_iv_uses_a_twelve_byte_nonce() {
+        let nonce = [0xA5; NONCE_LEN];
+        let iv = ccm_iv(&nonce);
+        assert_eq!(iv[0], 2); // L' = 2, so L = 3 and nonce length = 15 - L.
+        assert_eq!(&iv[1..13], &nonce);
+        assert_eq!(&iv[13..], &[0, 0, 0]);
     }
 
     /// Real enclave operations, so opt-in: on an Apple Silicon Mac with the

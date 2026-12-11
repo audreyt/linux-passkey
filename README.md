@@ -385,7 +385,7 @@ platform still asks for a token, the dialog names the site from its rpId.
 | `src/backend.rs` | `Backend` trait (credential keys + store cipher), process-global; shared conformance test |
 | `src/crypto.rs` | OpenSK `Ecdsa` over the backend's wrapped key material |
 | `src/tpm.rs` | TPM backend: TPM2 Create/Load/Sign; store key sealed to the TPM |
-| `src/sep.rs` | Secure Enclave backend: enclave key create/sign ioctls; store key is an enclave-sealed kernel trusted key, AES-GCM in the kernel (AF_ALG) |
+| `src/sep.rs` | Secure Enclave backend: enclave key create/sign ioctls; store key is an enclave-sealed kernel trusted key, AES-CCM in the kernel (AF_ALG, compatible with Aurora's restricted allowlist) |
 | `src/store.rs` | AES-256-GCM file store, TPM-sealed key, writer lock |
 | `src/presence.rs` | user presence = pinentry Confirm; the approval thread and killing it (`Pending`, `Abort`) |
 | `src/pinentry.rs` | pinentry (Assuan) client: the Confirm/Deny dialog, always reaped |
